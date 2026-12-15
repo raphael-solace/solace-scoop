@@ -197,10 +197,10 @@ digest:
 User's accounts (Supabase)
   │
   ▼
-8 research queries per company (Perplexity via SAP AI Core)
+8 research queries per company (LiteLLM web search)
   │
   ▼
-Rank by diversity + freshness (Perplexity)
+Rank by diversity + freshness
   │
   ▼
 Cap risk signals (max 3)
@@ -219,8 +219,8 @@ Render email / store in Supabase / show on account page
 
 ## Dependencies
 
-- **Perplexity API** (via SAP AI Core or direct): web search + LLM synthesis
-- **GPT-4o-mini** (via SAP AI Core or LiteLLM): dedup review
+- **LiteLLM Responses**: web search + LLM synthesis
+- **GPT-4o-mini** (via LiteLLM): dedup review
 - **Supabase**: user data, company lists, digest history
 - **Gmail SMTP**: email delivery
 - **GitHub Actions**: weekly cron (Sunday research, Monday send)

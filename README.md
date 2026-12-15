@@ -12,7 +12,7 @@ Twelve research queries cover each customer account, including champions & stake
 
 1. Colleagues manage their customer accounts through the account page and FastAPI API, backed by RDS
 2. EventBridge launches the weekly pipeline in ECS Fargate
-3. Perplexity sonar-pro searches run through SAP AI Core, with bounded query concurrency
+3. Web searches run through LiteLLM Responses, with bounded query concurrency
 4. A three-layer quality gate filters out stale, vague, or repeated signals
 5. A Solace-branded email lands in the colleague's inbox with actionable intel
 
@@ -44,7 +44,7 @@ Signals pass through three layers before reaching an inbox:
 
 1. **Date filter** — drops signals with dates older than 14 days and background info
 2. **History dedup** — checks source URLs, headlines, and event fingerprints against 12 weeks of delivered signals
-3. **LLM review** — GPT-4o-mini reviews repeated events through SAP AI Core, with a LiteLLM fallback
+3. **LLM review** — GPT-4o-mini reviews repeated events through LiteLLM
 
 Weekly readiness also checks account ownership, specific source links, delivery-day freshness, candidate uniqueness, and email rendering.
 
@@ -81,18 +81,25 @@ Production commands run in the ECS digest task with its Secrets Manager configur
 | Recovery | Monday 03:00 |
 | Delivery | Monday 06:00 |
 
-Failed research produces a nonzero task exit and an owner readiness report. AI Core tokens use the issuer's expiry, refresh ahead of expiry, and retry one unauthorized completion with a refreshed token. Throttled requests receive longer backoff.
+Failed research produces a nonzero task exit and an owner readiness report. Both model calls use the server-side LiteLLM key. The gateway must complete a web search for research. For private tips and newsroom fallback, Scoop checks publication dates from result metadata or the publisher’s article metadata. Unverified dates are rejected. Throttled requests receive longer backoff.
 
 `deploy.sh` updates the API, digest task, scheduler targets, and scheduler task permissions. Terraform manages the schedules under `infra/`. The public HTTPS API origin is configured through `public_api_url` and supplies email feedback links.
 
 The deployment script carries forward running task revisions during infrastructure preparation. Scheduler permissions cover the old and new revisions during the switch. Existing ALB attachments and ingress rules remain owned by the public routing setup. Deployment checks verify the requested API revision after ECS stabilizes.
 
-Run the focused regression suite from the repository root with `PYTHONPATH=backend python3 -m pytest -q backend/test_aicore.py backend/test_accounts.py backend/test_admin.py backend/test_readiness.py backend/test_submitted_signals.py`.
+Run the focused regression suite from the repository root with `PYTHONPATH=backend python3 -m pytest -q backend/test_llm_gateway.py backend/test_accounts.py backend/test_admin.py backend/test_readiness.py backend/test_submitted_signals.py`.
 
 ## Tech stack
 
 - **Frontend**: Vanilla HTML/CSS/JS — GitHub Pages
 - **Backend**: Python / FastAPI on ECS Fargate, scheduled through EventBridge
-- **AI**: SAP AI Core with Perplexity sonar-pro and GPT-4o-mini, plus configured direct API fallbacks
+- **AI**: LiteLLM with web search (azure-gpt-5.6-sol) and duplicate review (azure-gpt-4o-mini). Provision LITELLM_KEY and LITELLM_URL in the scoop/litellm JSON secret before deploying. Only its ARN is in Terraform
 - **Database**: Amazon RDS PostgreSQL via asyncpg
 - **Email**: Office 365 SMTP with Gmail fallback, HTML and plain-text versions
+
+
+### Production access
+
+ECS injects LITELLM_KEY and LITELLM_URL from the managed LiteLLM secret at task startup. After a key rotation, redeploy the API and run a no-email digest check. Scheduled jobs read the current value at launch. Never copy provider secrets into Terraform variables, browser settings, or GitHub Pages.
+
+The public API remains behind API Gateway. Its HTTPS integration sends a dedicated origin header to the load balancer. The listener checks the origin hostname and header. When rotating the origin value, temporarily allow both values on the listener, update the integration, verify health and readiness, then remove the prior value. Port 8000 accepts traffic only from the load balancer security group. The shared listener also serves another application. Preserve unrelated host rules.

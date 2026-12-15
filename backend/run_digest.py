@@ -11,7 +11,7 @@ Auto-detect: if run on Sunday, defaults to --research-only.
              if run on Monday, defaults to --send-only.
 
 Weekly pipeline (default "both" mode):
-  1. Research signals via Perplexity/AI Core (8 queries per company)
+  1. Research signals via LiteLLM web search
   2. Quality filter: remove low-value signals, wrong companies, bad dates
   3. LinkedIn enrichment: find real profile URLs for contacts
   4. Save to DB
@@ -94,13 +94,7 @@ def quality_filter(items: list[dict], user_companies: list[str]) -> list[dict]:
 
 async def enrich_linkedin(items: list[dict]) -> list[dict]:
     """Find real LinkedIn profile URLs for contacts."""
-    deployment_id = os.getenv("AICORE_DEPLOYMENT_PPLX", "")
-    if not deployment_id:
-        return items
-
-    import aicore
-    if not aicore.is_configured():
-        return items
+    from digest import _call_model
 
     # Collect unique contacts needing LinkedIn
     contacts = {}
@@ -123,22 +117,17 @@ async def enrich_linkedin(items: list[dict]) -> list[dict]:
 
     for key, c in contacts.items():
         try:
-            data = await aicore.chat_completion(
-                deployment_id=deployment_id,
-                model="sonar-pro",
-                messages=[
-                    {"role": "system", "content": "Return ONLY a valid LinkedIn profile URL. Nothing else. If you cannot find the exact profile, return empty string."},
-                    {"role": "user", "content": f"Find the LinkedIn profile URL for {c['name']}, {c['title']} at {c['company']}. Return ONLY the URL like https://www.linkedin.com/in/username or empty string if not found."},
-                ],
+            data = await _call_model(
+                system="Return only a LinkedIn profile URL found in the results. If unverified, return an empty string.",
+                prompt=f"Find the LinkedIn profile URL for {c['name']}, {c['title']} at {c['company']}.",
                 max_tokens=100,
-                temperature=0.0,
             )
             content = data["choices"][0]["message"]["content"].strip()
             if "linkedin.com/in/" in content:
                 for word in content.split():
                     if "linkedin.com/in/" in word:
                         url = word.strip("\"'.,;")
-                        if url.startswith("http") and _is_legit_linkedin(url):
+                        if url in {r["url"] for r in data.get("search_results", [])} and _is_legit_linkedin(url):
                             linkedin_map[key] = url
                             break
         except Exception:

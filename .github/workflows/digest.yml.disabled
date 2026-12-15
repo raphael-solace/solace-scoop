@@ -41,19 +41,11 @@ jobs:
 
       - name: Run digest pipeline
         env:
-          PPLX_KEY: ${{ secrets.PPLX_KEY }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          SAP_AICORE_AUTH_URL: ${{ secrets.SAP_AICORE_AUTH_URL }}
-          SAP_AICORE_CLIENT_ID: ${{ secrets.SAP_AICORE_CLIENT_ID }}
-          SAP_AICORE_CLIENT_SECRET: ${{ secrets.SAP_AICORE_CLIENT_SECRET }}
-          SAP_AICORE_BASE_URL: ${{ secrets.SAP_AICORE_BASE_URL }}
-          SAP_AICORE_RESOURCE_GROUP: ${{ secrets.SAP_AICORE_RESOURCE_GROUP }}
-          AICORE_DEPLOYMENT_PPLX: ${{ secrets.AICORE_DEPLOYMENT_PPLX }}
-          AICORE_DEPLOYMENT_GPT4O_MINI: ${{ secrets.AICORE_DEPLOYMENT_GPT4O_MINI }}
           LITELLM_URL: ${{ secrets.LITELLM_URL }}
           LITELLM_KEY: ${{ secrets.LITELLM_KEY }}
           ALLOWED_RECIPIENTS: ${{ secrets.ALLOWED_RECIPIENTS }}

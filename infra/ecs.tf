@@ -7,16 +7,21 @@ resource "aws_cloudwatch_log_group" "app" {
   retention_in_days = 30
 }
 
+data "aws_security_group" "scoop_alb" {
+  name   = "${var.app_name}-alb"
+  vpc_id = data.aws_vpc.default.id
+}
+
 resource "aws_security_group" "app" {
   name        = "${var.app_name}-ecs"
   description = "Scoop ECS tasks"
   vpc_id      = data.aws_vpc.default.id
 
   ingress {
-    from_port   = 8000
-    to_port     = 8000
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    from_port       = 8000
+    to_port         = 8000
+    protocol        = "tcp"
+    security_groups = [data.aws_security_group.scoop_alb.id]
   }
 
   egress {
@@ -24,11 +29,6 @@ resource "aws_security_group" "app" {
     to_port     = 0
     protocol    = "-1"
     cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  lifecycle {
-    # The public routing setup maintains the live ingress rules.
-    ignore_changes = [ingress]
   }
 }
 
@@ -63,6 +63,7 @@ resource "aws_ecs_task_definition" "api" {
     }
 
     secrets = concat(
+      local.llm_secrets,
       [for k, _ in local.all_env_vars : {
         name      = k
         valueFrom = "${aws_secretsmanager_secret.app_env.arn}:${k}::"
@@ -130,10 +131,10 @@ resource "aws_ecs_task_definition" "digest" {
     essential = true
     command   = ["python", "run_digest.py", "--research-only"]
 
-    secrets = [for k, _ in local.all_env_vars : {
+    secrets = concat(local.llm_secrets, [for k, _ in local.all_env_vars : {
       name      = k
       valueFrom = "${aws_secretsmanager_secret.app_env.arn}:${k}::"
-    }]
+    }])
 
     logConfiguration = {
       logDriver = "awslogs"

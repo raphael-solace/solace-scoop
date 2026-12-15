@@ -18,3 +18,8 @@ supabase
 __pycache__
 *.pyc
 *.log
+
+**/.env*
+backend/test_*.py
+backend/send_brand_all.py
+*.xlsx

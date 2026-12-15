@@ -47,7 +47,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Scoop API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Scoop API", version="0.3.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 app.add_middleware(
     CORSMiddleware,
@@ -660,10 +660,10 @@ Solace sells PubSub+ Event Broker, Event Portal, and Agent Mesh for event-driven
 When relevant, connect insights to how Solace could help, but don't force it.""",
             prompt=req.question,
             max_tokens=800,
-            provider="pplx",
+            provider="research",
         )
         answer = data["choices"][0]["message"]["content"]
         sources = data.get("citations", [])
         return {"answer": answer, "sources": sources}
-    except Exception as e:
-        return {"error": str(e)}
+    except Exception:
+        raise HTTPException(503, "Research is temporarily unavailable.") from None

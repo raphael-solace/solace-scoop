@@ -28,6 +28,7 @@ resource "aws_iam_role_policy" "task_execution_secrets" {
       Action = ["secretsmanager:GetSecretValue"]
       Resource = [
         aws_secretsmanager_secret.app_env.arn,
+        data.aws_secretsmanager_secret.litellm.arn,
         aws_secretsmanager_secret.admin_auth.arn,
       ]
     }]

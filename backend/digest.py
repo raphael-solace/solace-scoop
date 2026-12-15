@@ -10,10 +10,7 @@ Four-pass approach:
   3. Rank by urgency and impact, return top N.
   4. Week-over-week dedup via cheap LLM.
 
-Provider priority:
-  - SAP AI Core (if configured) for Perplexity and GPT calls
-  - Direct Perplexity API (fallback)
-  - LiteLLM proxy (fallback for dedup)
+Research and duplicate review run through the configured LiteLLM gateway.
 """
 
 from __future__ import annotations
@@ -21,7 +18,6 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 import json
-import os
 import random
 import re
 from datetime import date, datetime, timedelta
@@ -32,7 +28,7 @@ import httpx
 
 from config import cfg
 
-PPLX_API_URL = "https://api.perplexity.ai/chat/completions"
+import llm_gateway
 
 _PROVIDER_METRICS: dict[str, dict[str, int]] = {}
 
@@ -88,155 +84,54 @@ SIGNAL_CATEGORIES = {
 ALL_TAGS = ", ".join(SIGNAL_CATEGORIES.keys())
 
 
-# -- Model call with fallback chain -----------
-
 async def _call_model(
-    system: str,
-    prompt: str,
-    max_tokens: int | None = None,
-    provider: str = "pplx",
+    system: str, prompt: str, max_tokens: int | None = None, provider: str = "research",
 ) -> dict:
-    """Call a model with fallback: AI Core -> direct API -> error.
-
-    provider: "pplx" for Perplexity sonar-pro, "gpt" for GPT-4o-mini (dedup).
-    Returns the full API response dict.
-    """
-    pplx_cfg = cfg["perplexity"]
-    tokens = max_tokens or pplx_cfg["max_tokens"]
-    temp = pplx_cfg["temperature"]
-    messages = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": prompt},
-    ]
-
-    max_retries = pplx_cfg["max_retries"]
-    base_delay = pplx_cfg["retry_base_delay_sec"]
-
-    # Try SAP AI Core first
-    deployment_env = "AICORE_DEPLOYMENT_PPLX" if provider == "pplx" else "AICORE_DEPLOYMENT_GPT4O_MINI"
-    deployment_id = os.getenv(deployment_env, "")
-    model = "sonar-pro" if provider == "pplx" else "gpt-4o-mini"
-
-    if deployment_id:
-        import aicore
-        if aicore.is_configured():
-            for attempt in range(max_retries):
+    """Route web research and inexpensive duplicate review through LiteLLM."""
+    # Older standalone jobs use "pplx" as the name of the research operation.
+    if provider not in {"research", "pplx", "gpt"}:
+        raise ValueError("Unsupported model operation")
+    review = provider == "gpt"
+    route = "litellm_review" if review else "litellm_research"
+    settings = cfg["litellm"]
+    for attempt in range(settings["max_retries"]):
+        wait = settings["retry_base_delay_sec"] * (2 ** attempt) + random.random()
+        try:
+            result = await llm_gateway.complete(
+                system, prompt, review=review, tokens=max_tokens or settings["max_tokens"]
+            )
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            _record_provider_metric(route, f"http_{status}")
+            if status not in (408, 429) and status < 500:
+                raise RuntimeError(f"LiteLLM request refused ({status})") from None
+            if status == 429:
                 try:
-                    result = await aicore.chat_completion(
-                        deployment_id=deployment_id,
-                        model=model,
-                        messages=messages,
-                        max_tokens=tokens,
-                        temperature=temp,
-                    )
-                    _record_provider_metric(f"aicore_{provider}", "successes")
-                    return result
-                except httpx.HTTPStatusError as e:
-                    status = e.response.status_code
-                    retryable = status == 429 or status >= 500
-                    _record_provider_metric(f"aicore_{provider}", f"http_{status}")
-                    if retryable and attempt < max_retries - 1:
-                        wait = base_delay * (2 ** attempt) + random.uniform(0, 1)
-                        if status == 429:
-                            try:
-                                retry_after = float(e.response.headers.get("Retry-After", 0))
-                            except ValueError:
-                                retry_after = 0
-                            wait = max(wait, 30 * (attempt + 1), min(retry_after, 120))
-                        print(f"      [ai-core HTTP {status}] retrying in {wait:.0f}s...")
-                        await asyncio.sleep(wait)
-                        continue
-                    print(f"      [ai-core HTTP {status}] falling back")
-                    break
-                except (httpx.TimeoutException, httpx.NetworkError) as e:
-                    _record_provider_metric(f"aicore_{provider}", "network_errors")
-                    if attempt < max_retries - 1:
-                        wait = base_delay * (2 ** attempt) + random.uniform(0, 1)
-                        print(f"      [ai-core {type(e).__name__}] retrying in {wait:.0f}s...")
-                        await asyncio.sleep(wait)
-                        continue
-                    print(f"      [ai-core {type(e).__name__}] falling back")
-                    break
-                except Exception as e:
-                    _record_provider_metric(f"aicore_{provider}", "errors")
-                    print(f"      [ai-core error] {type(e).__name__}, falling back")
-                    break
+                    retry_after = float(exc.response.headers.get("Retry-After", "0"))
+                except ValueError:
+                    retry_after = 0
+                wait = max(wait, 30 * (attempt + 1), min(retry_after, 120))
+        except httpx.TransportError:
+            _record_provider_metric(route, "network_errors")
+        except (ValueError, KeyError, TypeError):
+            _record_provider_metric(route, "errors")
+        except Exception:
+            _record_provider_metric(route, "errors")
+            raise
+        else:
+            _record_provider_metric(route, "successes")
+            return result
+        if attempt + 1 < settings["max_retries"]:
+            await asyncio.sleep(wait)
+    raise RuntimeError(f"{route} failed after retries")
 
-    # Fallback: direct Perplexity API (for pplx provider)
-    if provider == "pplx":
-        api_key = os.getenv("PPLX_KEY", "")
-        if api_key:
-            for attempt in range(max_retries):
-                try:
-                    async with httpx.AsyncClient(timeout=60) as client:
-                        resp = await client.post(
-                            PPLX_API_URL,
-                            headers={
-                                "Authorization": f"Bearer {api_key}",
-                                "Content-Type": "application/json",
-                            },
-                            json={
-                                "model": "sonar-pro",
-                                "messages": messages,
-                                "max_tokens": tokens,
-                                "temperature": temp,
-                            },
-                        )
-                        if resp.status_code == 429:
-                            wait = base_delay * (2 ** attempt) + random.uniform(0, 1)
-                            print(f"      [pplx rate-limited] waiting {wait:.0f}s...")
-                            await asyncio.sleep(wait)
-                            continue
-                        resp.raise_for_status()
-                    _record_provider_metric("direct_pplx", "successes")
-                    return resp.json()
-                except httpx.HTTPStatusError as e:
-                    status = e.response.status_code
-                    _record_provider_metric("direct_pplx", f"http_{status}")
-                    if status >= 500 and attempt < max_retries - 1:
-                        wait = base_delay * (2 ** attempt) + random.uniform(0, 1)
-                        print(f"      [pplx HTTP {status}] retrying in {wait:.0f}s...")
-                        await asyncio.sleep(wait)
-                        continue
-                    raise
-                except (httpx.TimeoutException, httpx.NetworkError) as e:
-                    _record_provider_metric("direct_pplx", "network_errors")
-                    if attempt < max_retries - 1:
-                        wait = base_delay * (2 ** attempt) + random.uniform(0, 1)
-                        print(f"      [pplx {type(e).__name__}] retrying in {wait:.0f}s...")
-                        await asyncio.sleep(wait)
-                        continue
-                    raise
-                except Exception as e:
-                    _record_provider_metric("direct_pplx", "errors")
-                    print(f"      [pplx error] {type(e).__name__}")
-                    break
 
-    # Fallback: LiteLLM proxy (for gpt provider / dedup)
-    if provider == "gpt":
-        api_url = os.getenv("LITELLM_URL", "")
-        api_key = os.getenv("LITELLM_KEY", "")
-        if api_url and api_key:
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.post(
-                    f"{api_url.rstrip('/')}/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": os.getenv("LITELLM_MODEL", "azure-gpt-4o-mini"),
-                        "messages": messages,
-                        "max_tokens": tokens,
-                        "temperature": temp,
-                    },
-                )
-                resp.raise_for_status()
-            _record_provider_metric("litellm_gpt", "successes")
-            return resp.json()
-
-    _record_provider_metric(provider, "unavailable")
-    raise RuntimeError(f"No provider available for {provider}")
+def _ground_sources(item: dict, response: dict) -> None:
+    """Intersect per-item links with search evidence, never attach all results."""
+    _clean_sources(item)
+    if "search_results" in response:
+        allowed = {_canonical_source_url(row.get("url", "")) for row in response["search_results"]}
+        item["sources"] = [url for url in item.get("sources", []) if _canonical_source_url(url) in allowed]
 
 
 def _parse_json(content: str) -> dict | list:
@@ -510,7 +405,7 @@ IMPORTANT: If the news article NAMES a real person at {company} (appointed, quot
 
     items = None
     for parse_attempt in range(2):
-        data = await _call_model(system=system, prompt=user_prompt, provider="pplx")
+        data = await _call_model(system=system, prompt=user_prompt, provider="research")
         try:
             content = data["choices"][0]["message"]["content"]
             items = _parse_json(content)
@@ -529,7 +424,7 @@ IMPORTANT: If the news article NAMES a real person at {company} (appointed, quot
     for item in items:
         # Require item-specific sources. Copying all response citations onto every
         # item can attach unrelated articles to unsupported claims.
-        _clean_sources(item)
+        _ground_sources(item, data)
 
     # HARD DATE + SOURCE FILTER: a signal ships ONLY if it has a parseable date within the
     # window and the absolute freshness floor. Undated / unparseable / stale /
@@ -588,14 +483,16 @@ Return JSON (no markdown):
   "source": "<URL where you verified this person's role, else empty string>"
 }}""",
             max_tokens=200,
-            provider="pplx",
+            provider="research",
         )
         content = data["choices"][0]["message"]["content"].strip()
         if content.startswith("```"):
             content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         contact = json.loads(content)
         # Only use if name AND source are provided (verified)
-        if contact.get("name") and contact.get("source"):
+        if contact.get("name") and contact.get("source") in {
+            r["url"] for r in data.get("search_results", [])
+        }:
             item["contact_name"] = contact["name"]
             item["contact_title"] = contact.get("title", "")
             item["contact_linkedin"] = contact.get("linkedin", "")
@@ -1127,7 +1024,7 @@ Return at most 5 complete, non-duplicate items. Favor uncovered event types and 
 
 {output_instruction}""",
             max_tokens=2200,
-            provider="pplx",
+            provider="research",
         )
         content = data["choices"][0]["message"]["content"]
         items = _parse_json(content)
@@ -1136,9 +1033,15 @@ Return at most 5 complete, non-duplicate items. Favor uncovered event types and 
 
         items = [item for item in items if isinstance(item, dict)]
         for item in items:
-            _clean_sources(item)
+            _ground_sources(item, data)
 
         if newsroom_fallback:
+            from publication import fill_dates
+            selected = {
+                _canonical_source_url(url) for item in items for url in item.get("sources", [])
+                if _is_eligible_fallback_source(url, company) and _is_specific_article_url(url)
+            }
+            await fill_dates(data, selected, _canonical_source_url)
             dated_urls = {
                 _canonical_source_url(source["url"])
                 for source in data.get("search_results") or []
@@ -1487,7 +1390,7 @@ Return a JSON array of findings (0 to 3 items). No markdown, no code fences.
 ]
 
 If nothing found, return []. Do NOT invent activity.""",
-        provider="pplx",
+        provider="research",
     )
 
     content = data["choices"][0]["message"]["content"].strip()
@@ -1501,7 +1404,10 @@ If nothing found, return []. Do NOT invent activity.""",
     except (json.JSONDecodeError, ValueError):
         return []
 
-    return [i for i in items if isinstance(i, dict) and i.get("headline")]
+    valid = [i for i in items if isinstance(i, dict) and i.get("headline")]
+    for item in valid:
+        _ground_sources(item, data)
+    return [item for item in valid if item.get("sources")]
 
 
 async def generate_people_signals(people: list[dict]) -> list[dict]:
@@ -1583,7 +1489,7 @@ RULES:
 - If nothing genuinely recent found, return []. That is the correct answer.
 - Do NOT include undated content or content from previous years""",
                 max_tokens=600,
-                provider="pplx",
+                provider="research",
             )
             content = data["choices"][0]["message"]["content"].strip()
             if content.startswith("```"):
@@ -1596,7 +1502,7 @@ RULES:
                 if not item.get("headline"):
                     continue
                 url = item.get("source_url", "")
-                if any(d in url for d in excluded):
+                if not url or url not in {r["url"] for r in data.get("search_results", [])} or any(d in url for d in excluded):
                     continue
                 # HARD DATE FILTER: drop anything without date or too old
                 d = item.get("date", "")
@@ -1609,11 +1515,6 @@ RULES:
                 except ValueError:
                     continue
                 all_mentions.append(item)
-
-            sources = data.get("citations", [])
-            for item in all_mentions[-len(items):]:
-                if not item.get("source_url") and sources:
-                    item["source_url"] = sources[0]
 
         except Exception as e:
             print(f"    [brand-monitor] Query error: {e}")

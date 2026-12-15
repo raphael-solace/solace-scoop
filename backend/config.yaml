@@ -46,8 +46,7 @@ brand_monitor:
   recency_days: 14
   max_mentions_per_email: 10
 
-perplexity:
-  model: sonar-pro
+litellm:
   max_tokens: 2200
   ranking_max_tokens: 200
   temperature: 0.1

@@ -72,11 +72,9 @@ def test_research_lock_rejects_overlap_and_releases_after_failure() -> None:
 
 
 def test_throttled_provider_respects_retry_after() -> None:
-    request = httpx.Request("POST", "https://aicore.invalid")
+    request = httpx.Request("POST", "https://gateway.invalid")
     throttled = httpx.Response(429, request=request, headers={"Retry-After": "75"})
-    with patch.dict(os.environ, {"AICORE_DEPLOYMENT_PPLX": "deployment"}), \
-         patch("aicore.is_configured", return_value=True), \
-         patch("aicore.chat_completion", AsyncMock(side_effect=[
+    with patch("digest.llm_gateway.complete", AsyncMock(side_effect=[
              httpx.HTTPStatusError("throttled", request=request, response=throttled),
              {"choices": []},
          ])), \
@@ -107,24 +105,14 @@ def test_digest_email_retains_sources_feedback_and_fits_a_phone() -> None:
     assert "@media" not in plain
 
 
-def test_ai_core_404_falls_back_to_direct_perplexity() -> None:
-    async def run() -> None:
-        request = httpx.Request("POST", "https://aicore.invalid")
-        not_found = httpx.Response(404, request=request)
-        direct = httpx.Response(
-            200,
-            request=httpx.Request("POST", digest.PPLX_API_URL),
-            json={"choices": [{"message": {"content": "OK"}}]},
-        )
-        with patch.dict(os.environ, {"AICORE_DEPLOYMENT_PPLX": "missing", "PPLX_KEY": "test"}), \
-             patch("aicore.chat_completion", AsyncMock(side_effect=httpx.HTTPStatusError(
-                 "not found", request=request, response=not_found
-             ))), \
-             patch.object(httpx.AsyncClient, "post", AsyncMock(return_value=direct)):
-            result = await digest._call_model("system", "prompt", provider="pplx")
-        assert result["choices"][0]["message"]["content"] == "OK"
-
-    asyncio.run(run())
+def test_gateway_auth_failure_does_not_retry_or_use_another_provider() -> None:
+    import pytest
+    request = httpx.Request("POST", "https://gateway.invalid")
+    error = httpx.HTTPStatusError("forbidden", request=request, response=httpx.Response(403, request=request))
+    with patch("digest.llm_gateway.complete", AsyncMock(side_effect=error)) as call:
+        with pytest.raises(RuntimeError, match="403"):
+            asyncio.run(digest._call_model("system", "prompt"))
+        call.assert_awaited_once()
 
 
 def test_weekly_freshness_is_strictly_fourteen_days() -> None:
@@ -624,7 +612,7 @@ def test_readiness_email_renders_metrics_and_escapes_failures() -> None:
         "minimum_articles": 0, "maximum_articles": 5,
         "zero_article_digests": 1,
         "failed_users": [{"email": "bad@example.com", "errors": ["<invalid>"]}],
-        "provider_metrics": {"aicore_pplx": {"successes": 3, "http_429": 1}},
+        "provider_metrics": {"litellm_research": {"successes": 3, "http_429": 1}},
     }
     with patch.object(send_email, "send_raw_email") as sender:
         asyncio.run(send_email.send_readiness_email(report))

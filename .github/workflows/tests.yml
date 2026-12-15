@@ -30,7 +30,7 @@ jobs:
       - name: Run focused regressions
         run: >-
           python -m pytest -q
-          backend/test_aicore.py
+          backend/test_llm_gateway.py
           backend/test_accounts.py
           backend/test_admin.py
           backend/test_readiness.py

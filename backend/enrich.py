@@ -3,11 +3,9 @@ import os, json, asyncio, sys
 from pathlib import Path
 from datetime import date, timedelta
 
-for line in Path(__file__).parent.parent.joinpath('.env').read_text().splitlines():
-    line = line.strip()
-    if line and not line.startswith('#') and '=' in line:
-        key, val = line.split('=', 1)
-        os.environ[key.strip()] = val.strip()
+from dotenv import load_dotenv
+
+load_dotenv()
 
 sys.path.insert(0, str(Path(__file__).parent))
 import httpx
@@ -72,48 +70,26 @@ async def deep_research(company):
         {"role": "user", "content": prompt},
     ]
 
-    deployment_id = os.getenv("AICORE_DEPLOYMENT_PPLX", "")
-    if deployment_id:
-        import aicore
-        if aicore.is_configured():
-            try:
-                data = await aicore.chat_completion(
-                    deployment_id=deployment_id, model="sonar-pro",
-                    messages=messages, max_tokens=900, temperature=0.1,
-                )
-                content = data["choices"][0]["message"]["content"].strip()
-                if content.startswith("```"):
-                    content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-                items = json.loads(content)
-                if isinstance(items, dict):
-                    items = [items]
-
-                valid = []
-                for item in items:
-                    if not item.get("headline"):
-                        continue
-                    d = item.get("date", "")
-                    if not d:
-                        continue
-                    try:
-                        if date.fromisoformat(d) < cutoff:
-                            continue
-                    except ValueError:
-                        continue
-                    tag_key = item.get("tag", "tech_initiative")
-                    cat = SIGNAL_CATEGORIES.get(tag_key, {"tag": "Tech Initiative", "color": "blue"})
-                    item["tag"] = cat["tag"]
-                    item["tag_color"] = cat["color"]
-                    valid.append(item)
-
-                sources = data.get("citations", [])
-                for item in valid:
-                    if not item.get("sources"):
-                        item["sources"] = sources
-                return valid
-            except Exception as e:
-                print(f"      [ai-core error] {e}", flush=True)
-    return []
+    from digest import _call_model, _ground_sources, _is_fresh_enough, _parse_json
+    try:
+        data = await _call_model(messages[0]["content"], prompt, max_tokens=1500)
+        items = _parse_json(data["choices"][0]["message"]["content"])
+        if isinstance(items, dict):
+            items = [items]
+        valid = []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("headline"):
+                continue
+            _ground_sources(item, data)
+            if not item.get("sources") or not _is_fresh_enough(item, cutoff, today):
+                continue
+            category = SIGNAL_CATEGORIES.get(item.get("tag"), {"tag": "Tech Initiative", "color": "blue"})
+            item.update(tag=category["tag"], tag_color=category["color"])
+            valid.append(item)
+        return valid
+    except Exception as exc:
+        print(f"      [research error] {type(exc).__name__}", flush=True)
+        return []
 
 
 async def main():
@@ -190,4 +166,5 @@ async def main():
     print(f"\n=== ENRICHMENT DONE: +{enriched_total} signals ===", flush=True)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
