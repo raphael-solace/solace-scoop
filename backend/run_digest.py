@@ -29,6 +29,7 @@ import sys
 from datetime import date, timedelta
 
 from dotenv import load_dotenv
+import model_budget
 
 load_dotenv()
 
@@ -115,7 +116,7 @@ async def enrich_linkedin(items: list[dict]) -> list[dict]:
     print(f"    [linkedin] Searching for {len(contacts)} contacts...")
     linkedin_map = {}
 
-    for key, c in contacts.items():
+    for key, c in list(contacts.items())[:1 if model_budget.scheduled() else None]:
         try:
             data = await _call_model(
                 system="Return only a LinkedIn profile URL found in the results. If unverified, return an empty string.",
@@ -335,6 +336,10 @@ async def main(
                     await fail_digest_send(digest_id, str(exc))
                     raise
 
+        except model_budget.BudgetStop as error:
+            print(f"[budget] {error}", file=sys.stderr)
+            failures += 1
+            break
         except Exception as e:
             failures += 1
             print(f"  Error processing {user['email']}: {e}", file=sys.stderr)
@@ -484,12 +489,18 @@ async def preflight(email: str | None = None, *, strict: bool = True) -> dict:
 
 # -- Daily scan for breaking scoops ------------------------------------------
 
-async def daily_scan() -> None:
-    """Fast daily scan for critical signals (strength >= 5).
+def _weekday_sample(companies, count, today):
+    # Monday starts the next block after Friday. Preserve each portfolio and rotate fairly.
+    ordered = list(dict.fromkeys(companies))
+    if len(ordered) <= count:
+        return ordered
+    weekdays = (today.toordinal()-1)//7 * 5 + min(today.weekday(), 4)
+    start = weekdays * count % len(ordered)
+    return (ordered[start:] + ordered[:start])[:count]
 
-    Runs Tue-Fri. If a truly urgent signal is found, sends a breaking
-    scoop email immediately. Max 1 per user per week.
-    """
+
+async def daily_scan() -> None:
+    """Weekday scan for urgent signals using configured strength and weekly limits."""
     from db import (
         claim_digest_for_send,
         complete_digest_send,
@@ -527,11 +538,12 @@ async def daily_scan() -> None:
             if sent_count >= max_per_week:
                 continue
 
-            companies = [c["name"] for c in user.get("companies", [])][:companies_to_scan]
+            companies = _weekday_sample([c["name"] for c in user.get("companies", [])],
+                                        companies_to_scan, date.today())
             if not companies:
                 continue
 
-            # Research (fast — only top companies)
+            # Research the current weekday sample.
             items = await generate_signals(companies)
             if not items:
                 continue
@@ -594,6 +606,10 @@ async def daily_scan() -> None:
                 await fail_digest_send(digest_id, str(exc))
                 raise
 
+        except model_budget.BudgetStop as error:
+            print(f"[budget] {error}", file=sys.stderr)
+            failures += 1
+            break
         except Exception as e:
             failures += 1
             print(f"  Error (daily scan) {user.get('email', '?')}: {e}", file=sys.stderr)
@@ -646,6 +662,7 @@ if __name__ == "__main__":
     parser.add_argument("--daily-scan", action="store_true", help="Daily scan for breaking scoops")
     parser.add_argument("--brand-monitor", action="store_true", help="Search for Solace mentions")
     args = parser.parse_args()
+    os.environ["SCOOP_BATCH"] = "daily" if args.daily_scan else "brand" if args.brand_monitor else "weekly"
 
     if args.brand_monitor:
         asyncio.run(brand_monitor())

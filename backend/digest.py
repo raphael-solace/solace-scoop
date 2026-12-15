@@ -3,7 +3,7 @@ Scoop Digest Pipeline -- Solace Internal
 
 Four-pass approach:
   1. Solace context (hardcoded, no API call).
-  2. For each customer account, run 8 parallel queries:
+  2. For each customer account, combine related research topics into two searches:
      people moves, business initiatives, hiring velocity,
      partnerships/vendors, financial events, risk signals,
      competitive moves, regulatory/compliance.
@@ -16,6 +16,9 @@ Research and duplicate review run through the configured LiteLLM gateway.
 from __future__ import annotations
 
 import asyncio
+import copy
+import os
+import model_budget
 from collections import Counter
 import json
 import random
@@ -401,11 +404,28 @@ Prefer the most SPECIFIC primary source for each event. Include non-English and 
 If nothing genuinely happened recently, return []. That is the correct answer.
 
 IMPORTANT: If the news article NAMES a real person at {company} (appointed, quoted, mentioned), include them as contact_name. If nobody is explicitly named in your sources, leave contact_name empty. NEVER guess or invent names. Wrong contacts destroy trust with the salesperson."""
+    if query_type["name"] in ("breaking","business","technology","weekly"):
+        cap = 2 if query_type["name"] == "breaking" else 4
+        output_instruction = output_instruction.replace("0 to 7", f"0 to {cap}")
+        output_instruction += f"\nPrioritize specific, actionable news. Return at most {cap} events."
+    if query_type["name"] == "breaking":
+        system = (f"Today is {today.isoformat()}. Only include material, confirmed events dated "
+                  f"{cutoff.isoformat()} through today inclusive. Verify the event date and company. "
+                  "If there is no relevant event, return []. Do not invent names or URLs.")
+        output_instruction = (
+            "Return a JSON array with up to two objects and no other text. Each object needs "
+            f"company (exactly {company}), date (YYYY-MM-DD), headline, tag (strategic, risk, "
+            "leadership_change or partnership), signal_strength (integer 4 for a significant change "
+            "or 5 for a crisis or funded project with a deadline), persona_fit (integer 1-5), "
+            "so_what (one specific sentence for a Solace salesperson), message (one suggested question), "
+            "and sources (array of exact HTTPS links to individual articles)."
+        )
     user_prompt = f"{prompt}\n\n{output_instruction}"
 
     items = None
     for parse_attempt in range(2):
-        data = await _call_model(system=system, prompt=user_prompt, provider="research")
+        data = await _call_model(system=system, prompt=user_prompt, provider="research",
+                                 max_tokens=1050 if query_type["name"] == "breaking" else 2200)
         try:
             content = data["choices"][0]["message"]["content"]
             items = _parse_json(content)
@@ -504,8 +524,13 @@ Return JSON (no markdown):
 
 async def _enrich_all_contacts(items: list[dict]) -> list[dict]:
     """Enrich signals that are missing contacts with a dedicated search."""
+    # Optional lookups must leave room for every company's news search.
+    lookups = 0
     for item in items:
+        if model_budget.scheduled() and lookups >= 1:
+            break
         if not item.get("contact_name"):
+            lookups += 1
             print(f"    [contact search] {item.get('company', '?')}...")
             await _enrich_contact(item)
             await asyncio.sleep(1)  # pace to avoid rate limits
@@ -515,26 +540,71 @@ async def _enrich_all_contacts(items: list[dict]) -> list[dict]:
     return items
 
 
+# Cache only the public research step in this single scheduled process. Each user
+# gets a separate copy before private notes, history, ranking and enrichment.
+_PUBLIC_RESULTS = {}
+
+
+async def _cached_public(key, lookup):
+    if not model_budget.scheduled():
+        return await lookup()
+    if key not in _PUBLIC_RESULTS:
+        rows = await lookup()
+        if len(_PUBLIC_RESULTS) >= 1800:
+            _PUBLIC_RESULTS.pop(next(iter(_PUBLIC_RESULTS)))
+        _PUBLIC_RESULTS[key] = copy.deepcopy(rows)
+    return copy.deepcopy(_PUBLIC_RESULTS[key])
+
+
+def _query_plan(daily):
+    if daily:
+        return [{"name":"breaking", "prompt":(
+            "Search for the most material breaking announcements at {company} in the last {days} day. "
+            "Focus on leadership, major contracts, partnerships, security incidents, disruption, "
+            "regulatory action and technology investments. Return at most two strong events "
+            "(strength 4 or 5). Return [] if none qualify."
+        )}]
+    if model_budget.scheduled():
+        return [{"name":"weekly", "prompt":(
+            "Search for the most material business or technology news at {company} over the "
+            "last {days} days. Consider leadership changes, new projects, platform investments, "
+            "architecture, integrations, hiring, partners, financial news, risks, regulatory and "
+            "competitive developments. Prefer dated primary, trade or local sources. "
+            "Return up to four distinct events with specific sources."
+        )}]
+    groups = [
+        ("business", (0,1,3,4,7,11)),
+        ("technology", (2,5,6,8,9,10)),
+    ]
+    return [{"name":name, "prompt":
+             "Use one focused search covering these related angles. Pick at most four distinct "
+             "events with specific sources. Ignore angles without fresh evidence.\n" +
+             "\n".join(QUERY_TYPES[index]["prompt"] for index in indices)}
+            for name,indices in groups]
+
+
 async def _research_company_with_coverage(
     company: str,
     seller_context: dict,
     days_override: int | None = None,
 ) -> tuple[list[dict], int, int]:
-    # Bound per-company provider concurrency to avoid tenant-level 429 bursts.
-    semaphore = asyncio.Semaphore(3)
+    daily = os.getenv("SCOOP_BATCH") == "daily"
+    plan = _query_plan(daily)
+    days = days_override or (1 if daily else _get_recency_days())
 
-    async def run_query(query_type: dict):
-        async with semaphore:
-            return await _run_company_query(
-                query_type, company, seller_context, days_override=days_override
-            )
+    async def run_query(qt):
+        return await _cached_public(
+            ("query", company.strip().casefold(), qt["name"], days, date.today()),
+            lambda: _run_company_query(qt, company, seller_context, days_override=days),
+        )
 
-    tasks = [run_query(qt) for qt in QUERY_TYPES]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(*(run_query(q) for q in plan), return_exceptions=True)
 
     all_items = []
     succeeded = failed = 0
-    for query_type, result in zip(QUERY_TYPES, results):
+    for query_type, result in zip(plan, results):
+        if isinstance(result, model_budget.BudgetStop):
+            raise result
         if isinstance(result, Exception):
             failed += 1
             print(f"    [{query_type['name']}] Error: {type(result).__name__}")
@@ -1072,6 +1142,8 @@ Return at most 5 complete, non-duplicate items. Favor uncovered event types and 
         if valid:
             print(f"    [catchall] Found {len(valid)} signal(s)")
         return valid
+    except model_budget.BudgetStop:
+        raise
     except Exception as e:
         print(f"    [catchall] Error: {type(e).__name__}")
         if raise_on_error:
@@ -1117,7 +1189,7 @@ async def research_company_once(
         )
         item["tag"] = category["tag"]
         item["tag_color"] = category["color"]
-    coverage = {"succeeded": succeeded, "failed": failed, "total": len(QUERY_TYPES)}
+    coverage = {"succeeded": succeeded, "failed": failed, "total": succeeded + failed}
     return (items, coverage) if include_coverage else items
 
 
@@ -1205,14 +1277,14 @@ async def generate_signals(
     for i, company in enumerate(companies):
         if i > 0:
             await asyncio.sleep(cfg["digest"]["pace_between_companies_sec"])
-        print(f"  [{company}] ({len(QUERY_TYPES)} queries)")
+        print(f"  [{company}]")
         company_items, succeeded, failed = await _research_company_with_coverage(
             company, seller_context
         )
-        min_coverage = cfg["digest"].get("min_successful_queries_per_company", 6)
-        if succeeded < min_coverage:
+        min_coverage = cfg["digest"].get("min_query_coverage", 0.5)
+        if not succeeded or succeeded < (succeeded + failed) * min_coverage:
             failed_companies.append(company)
-            print(f"    [coverage] only {succeeded}/{len(QUERY_TYPES)} queries succeeded")
+            print(f"    [coverage] only {succeeded}/{succeeded + failed} queries succeeded")
             continue
         _apply_signal_categories(company_items)
         all_items.extend(company_items)
@@ -1229,6 +1301,8 @@ async def generate_signals(
 
     ranked = _rank_signals(all_items)
     print(f"  [ranked] {len(ranked)} signals")
+    if os.getenv("SCOOP_BATCH") == "daily":
+        return ranked
     return await _enrich_all_contacts(ranked)
 
 
@@ -1305,13 +1379,19 @@ async def generate_digest_for_user(user: dict, *, delivery_date: date | None = N
         recovery_companies.extend(
             [company for company in sample if per_company[company.strip().lower()] == 1][:extra]
         )
+    if model_budget.scheduled():
+        # Leave room for later users. Prioritize a small number of uncovered companies.
+        recovery_companies = recovery_companies[:2]
     if recovery_companies:
         print(f"  [recovery] Checking newsrooms and trade press for {len(recovery_companies)} accounts")
         seller_context = get_solace_context()
         recovered = []
         for company in recovery_companies:
-            company_items = await _run_catchall_query(
-                company, seller_context, days=fallback_days, newsroom_fallback=True
+            company_items = await _cached_public(
+                ("newsroom", company.strip().casefold(), today, fallback_days),
+                lambda: _run_catchall_query(
+                    company, seller_context, days=fallback_days, newsroom_fallback=True
+                ),
             )
             _apply_signal_categories(company_items)
             company_items = _filter_tracked_items(company_items, [company])
@@ -1516,6 +1596,8 @@ RULES:
                     continue
                 all_mentions.append(item)
 
+        except model_budget.BudgetStop:
+            raise
         except Exception as e:
             print(f"    [brand-monitor] Query error: {e}")
         await asyncio.sleep(2)

@@ -40,6 +40,8 @@ def test_destination_pinned_and_key_required(monkeypatch):
 
 @pytest.mark.parametrize("review", [False, True])
 def test_transport(monkeypatch, review):
+    monkeypatch.delenv("DEMO_BUDGET", raising=False)
+    monkeypatch.delenv("LITELLM_SECRET_ARN", raising=False)
     monkeypatch.setenv("LITELLM_URL", gateway.API_ROOT + "/")
     monkeypatch.setenv("LITELLM_KEY", "test-placeholder")
     result = {"choices": [{"message": {"content": "[]"}, "finish_reason": "stop"}]} if review else payload()
@@ -88,3 +90,103 @@ def test_lookup_rejects_private_or_unexpected_destinations():
                 assert not await publication._read(url)
             client.assert_not_called()
     asyncio.run(check())
+
+
+def test_scheduled_windows_and_smaller_keys():
+    from datetime import datetime, timezone
+    import model_budget as b
+    sunday = datetime(2026,12,20,19,tzinfo=timezone.utc)
+    monday = datetime(2026,12,21,3,tzinfo=timezone.utc)
+    info = dict(max_budget=200, spend=3.14, budget_reset_at='2027-01-01T00:00:00Z')
+    window = b.parse_window(info,sunday)
+    assert window.ceiling == b.micros(65)
+    assert b.limits(window,'weekly',sunday) == b.limits(window,'weekly',monday)
+    assert b.limits(window,'daily',sunday) != b.limits(window,'daily',monday)
+    assert b.parse_window({**info,'max_budget':50},sunday).ceiling == b.micros(32.50)
+    for bad in [None, -1, 'nan', 'inf']:
+        with pytest.raises(b.BudgetStop):
+            b.parse_window({**info,'spend':bad},sunday)
+
+
+def test_manual_reserve_and_reconciliation(monkeypatch):
+    from datetime import datetime, timezone
+    import model_budget as b
+    async def run():
+        window=b.Window(datetime(2030,1,1,tzinfo=timezone.utc),b.micros(130),b.micros(130),0)
+        with patch.object(b,'_current',AsyncMock(return_value=window)), patch.object(b,'adjust',AsyncMock()) as adjust:
+            monkeypatch.setenv('SCOOP_AUTOMATIC','1')
+            with pytest.raises(b.BudgetStop):
+                await b.reserve(None,'url','secret',False)
+            adjust.assert_not_awaited()
+            window.spend=0
+            hold=await b.reserve(None,'url','secret',False)
+            assert window.spend==b.micros('.08')
+            await hold.finish({'x-litellm-response-cost':'0.0123451'})
+            assert window.spend==12346
+            assert adjust.await_args.args[1] == 12346-80000
+            hold=await b.reserve(None,'url','secret',True)
+            await hold.finish({})
+            assert window.spend==12346+15000
+            monkeypatch.delenv('SCOOP_AUTOMATIC')
+            window.spend=b.micros(130)
+            assert await b.reserve(None,'url','secret',False) is None
+    asyncio.run(run())
+
+
+def test_no_budget_info_does_not_spend(monkeypatch):
+    import model_budget as b
+    monkeypatch.setenv('SCOOP_AUTOMATIC','1')
+    monkeypatch.setattr(b,'_window',None)
+    with pytest.raises(b.BudgetStop):
+        asyncio.run(b.reserve(None,gateway.API_ROOT,'test',False))
+
+
+def test_cache_isolation_and_query_plan(monkeypatch):
+    import digest
+    monkeypatch.setenv('SCOOP_AUTOMATIC','1')
+    monkeypatch.setattr(digest,'_PUBLIC_RESULTS',{})
+    original=[{'headline':'Public','sources':['a']}]
+    lookup=AsyncMock(return_value=original)
+    async def run():
+        first=await digest._cached_public('company',lookup)
+        first[0]['sources'].append('private')
+        second=await digest._cached_public('company',lookup)
+        assert second[0]['sources']==['a']
+        lookup.assert_awaited_once()
+        with patch.object(digest,'_run_company_query',AsyncMock(return_value=original)) as search:
+            await digest._research_company_with_coverage('Example',{})
+            await digest._research_company_with_coverage('Example',{})
+            assert search.await_count==1
+            monkeypatch.setenv('SCOOP_BATCH','daily')
+            await digest._research_company_with_coverage('Example',{})
+            assert search.await_count==2
+            assert search.await_args.kwargs['days_override']==1
+    asyncio.run(run())
+    monkeypatch.delenv("SCOOP_AUTOMATIC")
+    combined=' '.join(q['prompt'] for q in digest._query_plan(False))
+    assert all(q['prompt'] in combined for q in digest.QUERY_TYPES)
+
+
+def test_rotate_weekdays_and_keep_all_companies():
+    from run_digest import _weekday_sample
+    from datetime import date, timedelta
+    names = list('ABCDEFGHIJ')
+    batches = [_weekday_sample(names,2,date(2026,12,14)+timedelta(days=i)) for i in range(5)]
+    assert sorted(sum(batches,[])) == names
+    assert _weekday_sample(names,2,date(2026,12,21)) == batches[0]
+
+
+@pytest.mark.parametrize('automatic', [True,False])
+def test_shared_monthly_gate(monkeypatch,automatic):
+    import model_budget as b
+    monkeypatch.setenv('LITELLM_SECRET_ARN','private')
+    monkeypatch.setenv('SCOOP_AUTOMATIC',str(int(automatic)))
+    async def run():
+        with patch.object(b,'_meter',return_value={'ok':False,'reason':'limit'}) as call:
+            with pytest.raises(b.BudgetStop):
+                await b.shared_hold(False)
+            assert call.call_args.args[0]['automatic'] == automatic
+        with patch.object(b,'_meter',return_value={'ok':True,'ticket':'test'}) as call:
+            await b.settle(await b.shared_hold(True),'0.005')
+            assert call.call_args.args[0] == {'op':'finish','ticket':'test','cost':'0.005'}
+    asyncio.run(run())

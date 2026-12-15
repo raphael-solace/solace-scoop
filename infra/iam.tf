@@ -28,7 +28,6 @@ resource "aws_iam_role_policy" "task_execution_secrets" {
       Action = ["secretsmanager:GetSecretValue"]
       Resource = [
         aws_secretsmanager_secret.app_env.arn,
-        data.aws_secretsmanager_secret.litellm.arn,
         aws_secretsmanager_secret.admin_auth.arn,
       ]
     }]
@@ -81,5 +80,35 @@ resource "aws_iam_role_policy" "eventbridge_run_task" {
         ]
       }
     ]
+  })
+}
+
+resource "aws_iam_role_policy" "llm_runtime" {
+  name = "read-litellm"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = [data.aws_secretsmanager_secret.litellm.arn]
+    }]
+  })
+}
+
+data "aws_lambda_function" "demo_budget" {
+  function_name = "solace-demo-ai-budget"
+}
+
+resource "aws_iam_role_policy" "demo_budget" {
+  name = "invoke-demo-budget"
+  role = aws_iam_role.task.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["lambda:InvokeFunction"]
+      Resource = [data.aws_lambda_function.demo_budget.arn]
+    }]
   })
 }

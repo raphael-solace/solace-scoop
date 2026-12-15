@@ -67,7 +67,7 @@ signals = await generate_signals(["BNP Paribas", "Danone", "Airbus"])
 ### As a weekly email digest
 
 The full pipeline:
-1. **Sunday evening**: Research all accounts for all users, save to database
+1. **Sunday evening**: Research rotating company portfolios for all users and save to the database
 2. **Monday morning**: Render and send branded email digests
 
 ```bash
@@ -99,7 +99,7 @@ python run_digest.py --send-only       # Monday
 
 ## Research query types
 
-The pipeline runs 8 parallel queries per company:
+The weekly digest covers these topics in one combined search per company. Interactive company research runs two focused searches. The weekday scan rotates through two companies per user.
 
 | Query | What it finds | Time window |
 |-------|--------------|-------------|
@@ -197,7 +197,7 @@ digest:
 User's accounts (Supabase)
   │
   ▼
-8 research queries per company (LiteLLM web search)
+1 combined scheduled search per sampled company (LiteLLM web search)
   │
   ▼
 Rank by diversity + freshness
@@ -223,7 +223,7 @@ Render email / store in Supabase / show on account page
 - **GPT-4o-mini** (via LiteLLM): dedup review
 - **Supabase**: user data, company lists, digest history
 - **Gmail SMTP**: email delivery
-- **GitHub Actions**: weekly cron (Sunday research, Monday send)
+- EventBridge schedules research, recovery, delivery, weekday scans and brand monitoring on ECS Fargate.
 - **AWS EC2 + API Gateway**: backend for OTP auth
 
 ---

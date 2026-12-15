@@ -62,8 +62,8 @@ resource "aws_ecs_task_definition" "api" {
       startPeriod = 30
     }
 
+    environment = local.llm_environment
     secrets = concat(
-      local.llm_secrets,
       [for k, _ in local.all_env_vars : {
         name      = k
         valueFrom = "${aws_secretsmanager_secret.app_env.arn}:${k}::"
@@ -131,10 +131,11 @@ resource "aws_ecs_task_definition" "digest" {
     essential = true
     command   = ["python", "run_digest.py", "--research-only"]
 
-    secrets = concat(local.llm_secrets, [for k, _ in local.all_env_vars : {
+    environment = concat(local.llm_environment, [{ name = "SCOOP_AUTOMATIC", value = "1" }])
+    secrets = [for k, _ in local.all_env_vars : {
       name      = k
       valueFrom = "${aws_secretsmanager_secret.app_env.arn}:${k}::"
-    }])
+    }]
 
     logConfiguration = {
       logDriver = "awslogs"

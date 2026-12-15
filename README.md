@@ -2,7 +2,7 @@
 
 **Account intelligence for Solace colleagues** — powered by Solace Agent Mesh.
 
-Twelve research queries cover each customer account, including champions & stakeholders, EDA & integration signals, IT initiatives, partner activity, recent news, and competitive threats. A weekly email digest delivers fresh, sourced signals and suggested next steps.
+The scheduled digest uses one combined search per sampled company. Topics include stakeholders, integration, IT initiatives, partner activity, recent news and competitive threats. A weekly email digest delivers fresh, sourced signals and suggested next steps.
 
 **[Live demo](https://raphael-solace.github.io/solace-scoop/)**
 
@@ -22,7 +22,7 @@ Twelve research queries cover each customer account, including champions & stake
 Account page / FastAPI / RDS PostgreSQL
     |
     v
-[ECS Digest Pipeline - 12 research queries per company]
+[ECS Digest Pipeline - shared public research and per-user history]
     |
     +---> Champions & Stakeholders
     +---> EDA & Integration
@@ -89,17 +89,25 @@ The deployment script carries forward running task revisions during infrastructu
 
 Run the focused regression suite from the repository root with `PYTHONPATH=backend python3 -m pytest -q backend/test_llm_gateway.py backend/test_accounts.py backend/test_admin.py backend/test_readiness.py backend/test_submitted_signals.py`.
 
+## Shared AI budget
+
+Deploy [the private meter](infra/demo_budget/README.md) before the apps. Run the migrations to install the PostgreSQL ledger. The API and scheduled workers call the meter with a cost category and a receipt. A denied reservation stops the inference before any provider request is made. Local development can opt in with `DEMO_BUDGET=1` and an AWS session allowed to invoke the meter.
+
+The shared UTC calendar-month limit is the lower of $100 or the dollar equivalent of €95. Automatic work pauses at 65% of that shared total. The digest task also enforces a $65 rolling provider-window cap, $8.50 for a weekly edition including both recoveries, $0.90 per weekday scan and $0.30 per brand run. A smaller provider budget lowers the automatic threshold. Individual UTC dates identify daily and brand work. The Monday delivery date identifies weekly work.
+
+The original six schedules remain enabled. The weekday scan rotates through two companies per user. Each weekly run retains the existing rotating portfolio of up to 20 companies per user. A scheduled digest can perform up to two extra newsroom searches and one contact and one profile lookup per user. The scheduled job shares public results within its process. Private history, tips, ranking and recipients remain separate. Interactive company research can use two focused searches.
+
 ## Tech stack
 
 - **Frontend**: Vanilla HTML/CSS/JS — GitHub Pages
 - **Backend**: Python / FastAPI on ECS Fargate, scheduled through EventBridge
-- **AI**: LiteLLM with web search (azure-gpt-5.6-sol) and duplicate review (azure-gpt-4o-mini). Provision LITELLM_KEY and LITELLM_URL in the scoop/litellm JSON secret before deploying. Only its ARN is in Terraform
+- **AI**: LiteLLM uses azure-gpt-5.6-luna with web search, plus azure-gpt-4o-mini for duplicate review. Each paid call first reserves funds with the shared budget service.
 - **Database**: Amazon RDS PostgreSQL via asyncpg
 - **Email**: Office 365 SMTP with Gmail fallback, HTML and plain-text versions
 
 
 ### Production access
 
-ECS injects LITELLM_KEY and LITELLM_URL from the managed LiteLLM secret at task startup. After a key rotation, redeploy the API and run a no-email digest check. Scheduled jobs read the current value at launch. Never copy provider secrets into Terraform variables, browser settings, or GitHub Pages.
+The ECS task role reads the shared `solace-demos/litellm` secret using `LITELLM_SECRET_ARN`. Its JSON fields are `api_key` and `base_url`. The latter must be `https://lite-llm.mymaas.net/v1`. Rotate once at the primary in Frankfurt. Replication to Canada is automatic. Allow two minutes after replication for cached credentials to refresh and run a no-email check. Keep the prior credential valid until the new one has been verified. Never copy provider secrets into Terraform variables, browser settings, or GitHub Pages.
 
 The public API remains behind API Gateway. Its HTTPS integration sends a dedicated origin header to the load balancer. The listener checks the origin hostname and header. When rotating the origin value, temporarily allow both values on the listener, update the integration, verify health and readiness, then remove the prior value. Port 8000 accepts traffic only from the load balancer security group. The shared listener also serves another application. Preserve unrelated host rules.

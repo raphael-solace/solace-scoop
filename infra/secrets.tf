@@ -12,15 +12,14 @@ resource "aws_secretsmanager_secret" "admin_auth" {
 
 # Only read metadata. Credentials are rotated outside Terraform.
 data "aws_secretsmanager_secret" "litellm" {
-  name = "${var.app_name}/litellm"
+  name = "solace-demos/litellm"
 }
 
 locals {
-  llm_secrets = [for k in ["LITELLM_KEY", "LITELLM_URL"] : {
-    name      = k
-    valueFrom = "${data.aws_secretsmanager_secret.litellm.arn}:${k}::"
+  llm_environment = [{
+    name  = "LITELLM_SECRET_ARN"
+    value = data.aws_secretsmanager_secret.litellm.arn
   }]
-
   admin_secret_keys = [
     "ADMIN_USERNAME",
     "ADMIN_PASSWORD_HASH",
