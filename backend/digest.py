@@ -1390,8 +1390,72 @@ def _weekly_company_sample(companies: list[str], limit: int, delivery_date: date
     return (ordered[start:] + ordered[:start])[:limit]
 
 
+async def _research_company_batch(companies, delivery_date):
+    """One public discovery request, then grounded extraction for each company."""
+    today = date.today()
+    cutoff = delivery_date - timedelta(days=MAX_SIGNAL_AGE_DAYS)
+    evidence = await _call_model(
+        system=(f"Today is {today.isoformat()}. Research only public company news. "
+                "Return concise factual notes grouped by company, with exact event dates and "
+                "citations to individual articles. Never invent dates, people or links."),
+        prompt=(f"For EACH of {json.dumps(companies)}, find up to TWO material events dated "
+                f"{cutoff.isoformat()} through {today.isoformat()}. Check company announcements "
+                "and trade or local-language press for leadership, technology/integration, "
+                "partnerships, contracts, financial or competitive developments. "
+                "Address every named company separately, including when no dated news qualifies. "
+                "Use specific article citations, not homepages or news indexes."),
+        max_tokens=2600, research_model=os.getenv('LITELLM_BATCH_MODEL', 'gemini-2.5-flash'),
+    )
+    from grounding import resolve
+    await asyncio.wait_for(resolve(evidence), timeout=30)
+    for extraction_attempt in range(2):
+        answer = await _call_model(
+            system=("Extract only supported public facts. Return a JSON object mapping EACH exact "
+                    "requested company name to an array of up to two signals. Use [] when no dated "
+                    "event qualifies. Never invent facts or dates and never omit a company key."),
+            prompt=(f"Companies: {json.dumps(companies)}. Dates must be {cutoff.isoformat()} through "
+                    f"{today.isoformat()}. Each signal needs company (the exact requested name), "
+                    "date (YYYY-MM-DD), headline, tag, signal_strength and persona_fit (integers 1-5), "
+                    "so_what (one concrete implication for a Solace messaging/integration salesperson), "
+                    "message (one useful conversation question), sources (exact individual publisher "
+                    "links supplied below). Include contact_name/contact_title only if explicitly named "
+                    "in the evidence. Use these tags: leadership_change, tech_initiative, partnership, "
+                    "financial_event, risk_reorg, competitive. Evidence: " + json.dumps({
+                        'notes':evidence['choices'][0]['message']['content'],
+                        'sources':evidence.get('search_results', []),
+                    })),
+            provider='gpt', max_tokens=3500,
+        )
+        try:
+            parsed = _parse_json(answer['choices'][0]['message']['content'])
+            if not isinstance(parsed, dict) or any(c not in parsed or not isinstance(parsed[c], list) for c in companies):
+                raise ValueError('Batch research omitted an account or returned an invalid shape')
+        except (ValueError, KeyError, TypeError):
+            if extraction_attempt:
+                raise
+            print('[research-batch] Retrying structured extraction using the same evidence', flush=True)
+        else:
+            break
+    results = {}
+    for company in companies:
+        valid = []
+        for item in parsed[company]:
+            if not isinstance(item, dict) or not item.get('headline'):
+                continue
+            if not _company_matches_tracked(item.get('company',''), {company.lower()}):
+                continue
+            _ground_sources(item, evidence)
+            item['sources'] = [u for u in item.get('sources',[]) if _is_specific_article_url(u)]
+            if item['sources'] and _is_fresh_enough(item, cutoff, today):
+                item['company'] = company
+                valid.append(item)
+        results[company] = valid[:2]
+    return results
+
+
 async def warm_weekly_research(users, delivery_date):
-    """Spend on every portfolio's primary evidence before optional enrichment."""
+    """Reuse successful checkpoints and batch public discovery before optional work."""
+    import research_cache
     samples = [_weekly_company_sample([c['name'] for c in u.get('companies', [])],
                cfg['digest']['companies_per_user'], delivery_date) for u in users]
     ordered = {}
@@ -1399,23 +1463,37 @@ async def warm_weekly_research(users, delivery_date):
         for sample in samples:
             if offset < len(sample):
                 ordered.setdefault(sample[offset].strip().casefold(), sample[offset])
-    print(f"[research-plan] {len(users)} portfolios, {len(ordered)} distinct sampled accounts", flush=True)
-    ctx = get_solace_context()
+    keys = {c:('query',c.strip().casefold(),'weekly',_get_recency_days(),_research_period())
+            for c in ordered.values()}
+    missing = []
+    for company,key in keys.items():
+        if key in _PUBLIC_RESULTS:
+            continue
+        rows = await research_cache.read(key)
+        if rows is None:
+            missing.append(company)
+        else:
+            _PUBLIC_RESULTS[key] = copy.deepcopy(rows)
+            _record_provider_metric('public_cache','successes')
+    print(f"[research-plan] {len(users)} portfolios, {len(keys)} accounts; {len(keys)-len(missing)} cached, {len(missing)} missing", flush=True)
+    groups = [missing[i:i+4] for i in range(0,len(missing),4)]
     failures = 0
-    names = list(ordered.values())
-    width = 4
-    for offset in range(0, len(names), width):
-        print(f"[research-start] {', '.join(names[offset:offset + width])}", flush=True)
-        results = await asyncio.gather(*(
-            _research_company_with_coverage(company, ctx)
-            for company in names[offset:offset + width]
-        ), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
+    completed = len(keys)-len(missing)
+    for offset in range(0,len(groups),2):
+        current = groups[offset:offset+2]
+        results = await asyncio.gather(*(_research_company_batch(g,delivery_date) for g in current),return_exceptions=True)
+        for companies,result in zip(current,results):
+            if isinstance(result, model_budget.BudgetStop):
                 raise result
-            _, succeeded, failed = result
-            failures += int(not succeeded)
-        print(f"[research-progress] {min(offset + width, len(names))}/{len(names)} accounts; failed={failures}", flush=True)
+            if isinstance(result, BaseException):
+                failures += len(companies)
+                print(f"[research-batch] Failed {companies}: {type(result).__name__}", flush=True)
+            else:
+                for company,items in result.items():
+                    await research_cache.write(keys[company],items)
+                    _PUBLIC_RESULTS[keys[company]]=copy.deepcopy(items)
+            completed += len(companies)
+        print(f"[research-progress] {completed}/{len(keys)} accounts; failed={failures}", flush=True)
     return failures
 
 

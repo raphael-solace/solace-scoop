@@ -55,9 +55,12 @@ def test_primary_research_visits_portfolios_round_robin(monkeypatch):
     monkeypatch.setitem(digest.cfg['digest'],'companies_per_user',20)
     users=[{'companies':[{'name':'A'},{'name':'Shared'}]},
            {'companies':[{'name':'B'},{'name':'Shared'}]}]
-    with patch('digest._research_company_with_coverage',AsyncMock(return_value=([],1,0))) as query:
+    monkeypatch.setattr(digest,'_PUBLIC_RESULTS',{})
+    with patch('research_cache.read',AsyncMock(return_value=None)), \
+         patch('research_cache.write',AsyncMock()), \
+         patch('digest._research_company_batch',AsyncMock(return_value={'A':[],'B':[],'Shared':[]})) as query:
         asyncio.run(digest.warm_weekly_research(users,date(2026,12,28)))
-        assert [c.args[0] for c in query.await_args_list]==['A','B','Shared']
+        assert query.await_args.args[0]==['A','B','Shared']
 
 
 def test_rejected_auth_does_not_consume_missing_cost_reservation(monkeypatch):
@@ -142,3 +145,31 @@ def test_provider_citation_wrappers_resolve_without_following_arbitrary_links():
     with patch('grounding.httpx.AsyncClient.stream',stream),patch('grounding._public',AsyncMock(return_value=False)):
         with pytest.raises(ValueError,match='public publisher'):
             asyncio.run(grounding.resolve(reply))
+
+
+def test_warming_reuses_existing_successful_company_checkpoints(monkeypatch):
+    monkeypatch.setattr(digest,'_PUBLIC_RESULTS',{})
+    users=[{'companies':[{'name':'A'}]}]
+    with patch('research_cache.read',AsyncMock(return_value=[])), \
+         patch('digest._research_company_batch',AsyncMock()) as search:
+        asyncio.run(digest.warm_weekly_research(users,date(2026,12,28)))
+        search.assert_not_awaited()
+
+
+def test_batch_cannot_infer_quiet_accounts_from_omitted_results():
+    reply={'choices':[{'message':{'content':'{}'}}],'search_results':[]}
+    with patch('digest._call_model',AsyncMock(return_value=reply)),patch('grounding.resolve',AsyncMock()):
+        with pytest.raises(ValueError,match='omitted an account'):
+            asyncio.run(digest._research_company_batch(['A','B'],date.today()))
+
+
+def test_batch_retries_formatting_without_repeating_paid_discovery():
+    evidence={'choices':[{'message':{'content':'Public search evidence'}}],'search_results':[]}
+    malformed={'choices':[{'message':{'content':'{broken'}}]}
+    valid={'choices':[{'message':{'content':'{"A": []}'}}]}
+    with patch('digest._call_model',AsyncMock(side_effect=[evidence,malformed,valid])) as calls, \
+         patch('grounding.resolve',AsyncMock()):
+        assert asyncio.run(digest._research_company_batch(['A'],date.today()))=={'A':[]}
+        assert calls.await_count==3
+        assert calls.await_args_list[0].kwargs['research_model']=='gemini-2.5-flash'
+        assert all(c.kwargs['provider']=='gpt' for c in calls.await_args_list[1:])

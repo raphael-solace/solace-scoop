@@ -2,7 +2,7 @@
 
 **Account intelligence for Solace colleagues** — powered by Solace Agent Mesh.
 
-The scheduled digest uses one combined search per sampled company. Topics include stakeholders, integration, IT initiatives, partner activity, recent news and competitive threats. A weekly email digest delivers fresh, sourced signals and suggested next steps.
+The scheduled digest uses shared public discovery in batches of up to four sampled companies. Topics include stakeholders, integration, IT initiatives, partner activity, recent news and competitive threats. A weekly email digest delivers fresh, sourced signals and suggested next steps.
 
 **[Live demo](https://raphael-solace.github.io/solace-scoop/)**
 
@@ -93,7 +93,7 @@ Run the focused regression suite from the repository root with `PYTHONPATH=backe
 
 Deploy [the private meter](infra/demo_budget/README.md) before the apps. Run the migrations to install the PostgreSQL ledger. The API and scheduled workers call the meter with a cost category and a receipt. A denied reservation stops the inference before any provider request is made. Local development can opt in with `DEMO_BUDGET=1` and an AWS session allowed to invoke the meter.
 
-The shared UTC calendar-month limit is the lower of $100 or the dollar equivalent of €95. Automatic work pauses at 65% of that shared total. The digest task also enforces a $65 rolling provider-window cap, $12.50 for a weekly edition including both recoveries, $0.90 per weekday scan and $0.30 per brand run. A smaller provider budget lowers the automatic threshold. Individual UTC dates identify daily and brand work. The Monday delivery date identifies weekly work.
+The shared UTC calendar-month limit is the lower of $100 or the dollar equivalent of €95. Automatic work pauses at 65% of that shared total. The digest task also enforces a $65 rolling provider-window cap, $8.50 for a weekly edition including both recoveries, $0.90 per weekday scan and $0.30 per brand run. A smaller provider budget lowers the automatic threshold. Individual UTC dates identify daily and brand work. The Monday delivery date identifies weekly work.
 
 The original six schedules remain enabled. The weekday scan rotates through two companies per user. Each weekly run retains the existing rotating portfolio of up to 20 companies per user. A scheduled digest can perform up to two extra newsroom searches and one contact and one profile lookup per user. The scheduled job persists validated public results in PostgreSQL and reuses them across Sunday and Monday recovery jobs. A round-robin primary research pass covers all sampled portfolios before optional lookups. Failed searches are never cached as quiet accounts, and incomplete portfolios cannot pass as completed research. Private history, tips, ranking and recipients remain separate. Interactive company research can use two focused searches.
 
@@ -101,7 +101,7 @@ The original six schedules remain enabled. The weekday scan rotates through two 
 
 - **Frontend**: Vanilla HTML/CSS/JS — GitHub Pages
 - **Backend**: Python / FastAPI on ECS Fargate, scheduled through EventBridge
-- **AI**: Weekly research uses gemini-3.8-flash for cited web evidence and azure-gpt-4o-mini for structured extraction and duplicate review. Other research operations retain the configured Responses model. Each paid call first reserves funds with the shared budget service.
+- **AI**: Weekly research batches up to four companies with gemini-2.5-flash for cited web evidence, retaining gemini-3.8-flash for individual retries and azure-gpt-4o-mini for structured extraction and duplicate review. Other research operations retain the configured Responses model. Each paid call first reserves funds with the shared budget service.
 - **Database**: Amazon RDS PostgreSQL via asyncpg
 - **Email**: Office 365 SMTP with Gmail fallback, HTML and plain-text versions
 
@@ -112,4 +112,4 @@ The ECS task role reads the shared `solace-demos/litellm` secret using `LITELLM_
 
 The public API remains behind API Gateway. Its HTTPS integration sends a dedicated origin header to the load balancer. The listener checks the origin hostname and header. When rotating the origin value, temporarily allow both values on the listener, update the integration, verify health and readiness, then remove the prior value. Port 8000 accepts traffic only from the load balancer security group. The shared listener also serves another application. Preserve unrelated host rules.
 
-Delivery holds use `users.delivery_paused` and `delivery_pause_reason`. Weekly, breaking and direct sends respect the hold; tracked accounts remain intact. Re-enable a reviewed profile by clearing the flag. Explicit operator catch-up work has a separate $12.50 `repair` allowance and still respects the shared automatic monthly and provider-window limits. No recurring schedule uses this allowance. Catch-up scripts must select only recipients without a successful weekly delivery since Monday; validate candidates before claiming any send.
+Delivery holds use `users.delivery_paused` and `delivery_pause_reason`. Weekly, breaking and direct sends respect the hold; tracked accounts remain intact. Re-enable a reviewed profile by clearing the flag. Explicit operator catch-up work has a separate $15 `repair` allowance and still respects the shared automatic monthly and provider-window limits. No recurring schedule uses this allowance. Catch-up scripts must select only recipients without a successful weekly delivery since Monday; validate candidates before claiming any send.
