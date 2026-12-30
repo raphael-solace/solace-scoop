@@ -56,6 +56,7 @@ litellm:
     weekly: 8.50
     daily: 0.90
     brand: 0.30
+    repair: 5.00  # explicit operator recovery only; no schedule uses this allowance
   max_retries: 2
   retry_base_delay_sec: 1
 
@@ -74,7 +75,7 @@ sources:
 email:
   subject_template: "{count} signals this week"
   welcome_subject: "Welcome to Scoop!"
-  first_digest_time: "Monday at 8am"
+  first_digest_time: "Monday morning"
   footer_text: "Powered by Solace Agent Mesh"
   branding:
     header_bg: "#093B5F"

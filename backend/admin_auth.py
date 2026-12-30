@@ -289,7 +289,7 @@ class LoginRateLimiter:
             self._trim_failures(state, now)
             state.last_seen = now
             self._entries.move_to_end(key)
-            return max(0, math.ceil(state.locked_until - now))
+            return min(math.ceil(self.lockout_seconds), max(0, math.ceil(state.locked_until - now)))
 
     def record_failure(self, username: str, direct_ip: str) -> int:
         now = self._clock()
@@ -305,7 +305,7 @@ class LoginRateLimiter:
                 state.locked_until = now + self.lockout_seconds
             self._entries.move_to_end(key)
             self._prune_and_bound(now)
-            return max(0, math.ceil(state.locked_until - now))
+            return min(math.ceil(self.lockout_seconds), max(0, math.ceil(state.locked_until - now)))
 
     def record_success(self, username: str, direct_ip: str) -> None:
         with self._lock:

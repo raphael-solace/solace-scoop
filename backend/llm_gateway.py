@@ -127,7 +127,7 @@ async def complete(system: str, prompt: str, *, review: bool, tokens: int) -> di
             # Responses counts internal reasoning in the output limit.
             "max_output_tokens": min(6000, tokens + 1200),
         }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=8), follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=8), follow_redirects=False) as client:
         hold = await model_budget.reserve(client, endpoint(), key, review)
         try:
             ticket = await model_budget.shared_hold(review)
@@ -135,13 +135,25 @@ async def complete(system: str, prompt: str, *, review: bool, tokens: int) -> di
             if hold:
                 await hold.finish({'x-litellm-response-cost':'0'})
             raise
-        response = await client.post(endpoint() + path, json=body,
-                                     headers={"Authorization": "Bearer " + key})
-        await model_budget.settle(ticket, response.headers.get('x-litellm-response-cost'))
+        try:
+            response = await asyncio.wait_for(
+                client.post(endpoint() + path, json=body,
+                            headers={"Authorization": "Bearer " + key}),
+                timeout=60 if model_budget.scheduled() else 120,
+            )
+        except asyncio.TimeoutError:
+            # HTTPX read timeout is per chunk; enforce an end-to-end deadline too.
+            raise httpx.ReadTimeout("LiteLLM response exceeded its deadline") from None
+        receipt = response.headers.get('x-litellm-response-cost')
+        # Authentication and throttling reject the request before inference.
+        # Keep conservative holds for ambiguous transport/server failures.
+        if receipt is None and response.status_code in (401, 403, 429):
+            receipt = '0'
+        await model_budget.settle(ticket, receipt)
         if response.status_code in (401, 403):
             _refresh_at = 0
         if hold:
-            await hold.finish(response.headers)
+            await hold.finish({**response.headers, **({'x-litellm-response-cost': receipt} if receipt is not None else {})})
         response.raise_for_status()
         data = response.json()
     if not review:

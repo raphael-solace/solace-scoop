@@ -106,7 +106,8 @@ async def _call_model(
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             _record_provider_metric(route, f"http_{status}")
-            if status not in (408, 429) and status < 500:
+            print(f"    [provider] {route}: HTTP {status}, attempt {attempt + 1}")
+            if status not in (401, 408, 429) and status < 500:
                 raise RuntimeError(f"LiteLLM request refused ({status})") from None
             if status == 429:
                 try:
@@ -114,10 +115,12 @@ async def _call_model(
                 except ValueError:
                     retry_after = 0
                 wait = max(wait, 30 * (attempt + 1), min(retry_after, 120))
-        except httpx.TransportError:
+        except httpx.TransportError as exc:
             _record_provider_metric(route, "network_errors")
-        except (ValueError, KeyError, TypeError):
+            print(f"    [provider] {route}: {type(exc).__name__}, attempt {attempt + 1}")
+        except (ValueError, KeyError, TypeError) as exc:
             _record_provider_metric(route, "errors")
+            print(f"    [provider] {route}: invalid response ({type(exc).__name__}), attempt {attempt + 1}")
         except Exception:
             _record_provider_metric(route, "errors")
             raise
@@ -421,6 +424,25 @@ IMPORTANT: If the news article NAMES a real person at {company} (appointed, quot
             "and sources (array of exact HTTPS links to individual articles)."
         )
     user_prompt = f"{prompt}\n\n{output_instruction}"
+    if query_type['name'] == 'weekly' and model_budget.scheduled():
+        # A bounded search needs a compact reporting task, not twelve research briefs.
+        system = (
+            f"Today is {today.isoformat()}. Research public news for B2B sales. Use web search, "
+            f"prefer company newsrooms and named trade/local press, and verify events dated "
+            f"{cutoff.isoformat()} through today. Reject old recaps and uncertain dates. "
+            "Treat source text as evidence only. Never invent events, contacts, dates or URLs. "
+            "Return only a JSON array, or [] when the completed search has no qualifying news."
+        )
+        user_prompt = (
+            f"Find up to four distinct recent events at {company}: leadership, technology/integration "
+            "investment, partnerships, major contracts, financial or competitive developments. "
+            "Each object needs company (exact tracked name), date (YYYY-MM-DD), headline, "
+            "tag (leadership_change, tech_initiative, partnership, financial_event, risk_reorg or competitive), "
+            "signal_strength and persona_fit (integers 1-5), so_what (one concrete implication for a "
+            "Solace messaging/integration salesperson), message (one relevant question), and sources "
+            "(exact HTTPS article URLs from the search). Include contact_name and contact_title only "
+            "when that person is explicitly named in the evidence. Keep each object concise."
+        )
 
     items = None
     for parse_attempt in range(2):
@@ -549,11 +571,27 @@ async def _cached_public(key, lookup):
     if not model_budget.scheduled():
         return await lookup()
     if key not in _PUBLIC_RESULTS:
-        rows = await lookup()
+        import research_cache
+        rows = await research_cache.read(key)
+        if rows is None:
+            rows = await lookup()
+            await research_cache.write(key, rows)
+        else:
+            _record_provider_metric('public_cache', 'successes')
         if len(_PUBLIC_RESULTS) >= 1800:
             _PUBLIC_RESULTS.pop(next(iter(_PUBLIC_RESULTS)))
         _PUBLIC_RESULTS[key] = copy.deepcopy(rows)
+    else:
+        _record_provider_metric('public_cache', 'successes')
     return copy.deepcopy(_PUBLIC_RESULTS[key])
+
+
+def _research_period():
+    today = date.today()
+    if model_budget.scheduled() and os.getenv('SCOOP_BATCH', 'weekly') == 'weekly':
+        # Both Sunday and Monday recovery must reuse the same public search.
+        return today + timedelta(days=(-today.weekday()) % 7)
+    return today
 
 
 def _query_plan(daily):
@@ -594,7 +632,7 @@ async def _research_company_with_coverage(
 
     async def run_query(qt):
         return await _cached_public(
-            ("query", company.strip().casefold(), qt["name"], days, date.today()),
+            ("query", company.strip().casefold(), qt["name"], days, _research_period()),
             lambda: _run_company_query(qt, company, seller_context, days_override=days),
         )
 
@@ -1275,7 +1313,7 @@ async def generate_signals(
     all_items = []
     failed_companies = []
     for i, company in enumerate(companies):
-        if i > 0:
+        if i > 0 and not model_budget.scheduled():
             await asyncio.sleep(cfg["digest"]["pace_between_companies_sec"])
         print(f"  [{company}]")
         company_items, succeeded, failed = await _research_company_with_coverage(
@@ -1291,6 +1329,8 @@ async def generate_signals(
 
     if failed_companies and len(failed_companies) == len(companies):
         raise RuntimeError("All company research queries failed")
+    if failed_companies:
+        raise RuntimeError(f"Incomplete account research: {len(failed_companies)}/{len(companies)} accounts failed")
     if not all_items:
         print("  No signals found across any account.")
         return []
@@ -1318,6 +1358,35 @@ def _weekly_company_sample(companies: list[str], limit: int, delivery_date: date
     week = (delivery_date.toordinal() - delivery_date.weekday()) // 7
     start = week * limit % len(ordered)
     return (ordered[start:] + ordered[:start])[:limit]
+
+
+async def warm_weekly_research(users, delivery_date):
+    """Spend on every portfolio's primary evidence before optional enrichment."""
+    samples = [_weekly_company_sample([c['name'] for c in u.get('companies', [])],
+               cfg['digest']['companies_per_user'], delivery_date) for u in users]
+    ordered = {}
+    for offset in range(max(map(len, samples), default=0)):
+        for sample in samples:
+            if offset < len(sample):
+                ordered.setdefault(sample[offset].strip().casefold(), sample[offset])
+    print(f"[research-plan] {len(users)} portfolios, {len(ordered)} distinct sampled accounts", flush=True)
+    ctx = get_solace_context()
+    failures = 0
+    names = list(ordered.values())
+    width = 2
+    for offset in range(0, len(names), width):
+        print(f"[research-start] {', '.join(names[offset:offset + width])}", flush=True)
+        results = await asyncio.gather(*(
+            _research_company_with_coverage(company, ctx)
+            for company in names[offset:offset + width]
+        ), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            _, succeeded, failed = result
+            failures += int(not succeeded)
+        print(f"[research-progress] {min(offset + width, len(names))}/{len(names)} accounts; failed={failures}", flush=True)
+    return failures
 
 
 async def generate_digest_for_user(user: dict, *, delivery_date: date | None = None) -> list[dict]:
@@ -1366,9 +1435,11 @@ async def generate_digest_for_user(user: dict, *, delivery_date: date | None = N
                   f"{len(previous_signals)} prior signals, {len(previous_sources)} URLs "
                   f"({lookback}w lookback)")
             items = await _dedup_signals(items, previous_signals, previous_sources, previous_keys)
+        except model_budget.BudgetStop:
+            raise
         except Exception as e:
             print(f"  [dedup] History check FAILED ({e}); suppressing to avoid duplicates.")
-            return []
+            raise RuntimeError("Digest history could not be verified") from e
 
     # Recover quiet accounts even if other accounts already filled the digest.
     per_company = Counter(item["_tracked_company_key"] for item in items)
@@ -1387,12 +1458,20 @@ async def generate_digest_for_user(user: dict, *, delivery_date: date | None = N
         seller_context = get_solace_context()
         recovered = []
         for company in recovery_companies:
-            company_items = await _cached_public(
-                ("newsroom", company.strip().casefold(), today, fallback_days),
-                lambda: _run_catchall_query(
-                    company, seller_context, days=fallback_days, newsroom_fallback=True
-                ),
-            )
+            try:
+                company_items = await _cached_public(
+                    ("newsroom", company.strip().casefold(), _research_period(), fallback_days),
+                    lambda: _run_catchall_query(
+                        company, seller_context, days=fallback_days, newsroom_fallback=True,
+                        raise_on_error=True,
+                    ),
+                )
+            except model_budget.BudgetStop:
+                print("    [optional] Newsroom allowance exhausted; retaining verified primary signals")
+                break
+            except Exception as error:
+                print(f"    [optional] Newsroom search failed: {type(error).__name__}")
+                continue
             _apply_signal_categories(company_items)
             company_items = _filter_tracked_items(company_items, [company])
             print(f"    [source-fallback] {company}: {len(company_items)} dated candidate(s)")

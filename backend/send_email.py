@@ -113,6 +113,8 @@ async def send_digest_email(user: dict, items: list[dict], digest_id: str = "") 
     all digests are redirected to the reviewer with a prefix showing
     who the digest was originally for.
     """
+    if user.get('delivery_paused'):
+        raise RuntimeError("Email delivery is paused for this profile")
     if not (SMTP_ADDRESS and SMTP_PASSWORD) and not (GMAIL_ADDRESS and GMAIL_APP_PASSWORD):
         raise RuntimeError("No SMTP credentials configured; digest was not sent")
 
@@ -144,6 +146,8 @@ async def send_digest_email(user: dict, items: list[dict], digest_id: str = "") 
 
 async def send_breaking_scoop_email(user: dict, item: dict, digest_id: str = "") -> None:
     """Send a timely account alert using the shared email layout."""
+    if user.get('delivery_paused'):
+        raise RuntimeError("Email delivery is paused for this profile")
     if not (SMTP_ADDRESS and SMTP_PASSWORD) and not (GMAIL_ADDRESS and GMAIL_APP_PASSWORD):
         raise RuntimeError("No SMTP credentials configured; breaking scoop was not sent")
     html = render_digest(user, [item], digest_id=digest_id, breaking=True)

@@ -383,6 +383,8 @@ async def run_digest(req: DigestRequest):
     if not req.user_email:
         raise HTTPException(400, "user_email is required; bulk sends run through the scheduled preflighted CLI")
     user = await get_user_by_email(req.user_email)
+    if user and user.get('delivery_paused'):
+        raise HTTPException(409, "Email delivery is paused for this profile")
     users = [user] if user else []
 
     sent = 0

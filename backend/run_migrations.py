@@ -21,6 +21,8 @@ MIGRATIONS = [
     "migrate_auth_rate_limits.sql",
     "migrate_submitted_signals.sql",
     "migrate_model_budget.sql",
+    "migrate_research_cache.sql",
+    "migrate_delivery_pauses.sql",
 ]
 
 

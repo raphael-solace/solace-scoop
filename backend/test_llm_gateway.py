@@ -145,6 +145,8 @@ def test_cache_isolation_and_query_plan(monkeypatch):
     import digest
     monkeypatch.setenv('SCOOP_AUTOMATIC','1')
     monkeypatch.setattr(digest,'_PUBLIC_RESULTS',{})
+    monkeypatch.setattr('research_cache.read', AsyncMock(return_value=None))
+    monkeypatch.setattr('research_cache.write', AsyncMock())
     original=[{'headline':'Public','sources':['a']}]
     lookup=AsyncMock(return_value=original)
     async def run():

@@ -35,3 +35,4 @@ jobs:
           backend/test_admin.py
           backend/test_readiness.py
           backend/test_submitted_signals.py
+          backend/test_research_recovery.py

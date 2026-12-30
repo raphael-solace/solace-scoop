@@ -48,6 +48,7 @@ def _eligible_user(user: dict) -> bool:
         user
         and user.get("email", "").lower().endswith("@solace.com")
         and user.get("companies")
+        and not user.get("delivery_paused", False)
     )
 
 
@@ -234,10 +235,27 @@ async def main(
         }
 
     print(f"Processing {len(users)} user(s), mode={mode}...")
-    if mode in ("both", "research-only"):
-        reset_provider_metrics()
     failures = 0
     research_attempts = 0
+    if mode in ("both", "research-only"):
+        reset_provider_metrics()
+        if not email and model_budget.scheduled():
+            from digest import warm_weekly_research
+            to_research = []
+            for user in users:
+                if resume_research:
+                    state = await build_readiness_report(user['email'], delivery_date=delivery_date)
+                    if state['status'] != 'NOT READY':
+                        continue
+                to_research.append(user)
+            try:
+                if to_research:
+                    research_attempts += 1
+                    await warm_weekly_research(to_research, delivery_date)
+            except Exception as error:
+                print(f"[research-plan] Stopped: {type(error).__name__}: {error}", file=sys.stderr)
+                failures += 1
+                users = []  # Still emit the full live readiness report below.
 
     for user in users:
         try:
@@ -402,7 +420,7 @@ async def build_readiness_report(
 
     users = [await get_user_by_email(email)] if email else await get_all_users()
     internal = [u for u in users if u and u.get("email", "").lower().endswith("@solace.com")]
-    eligible = [u for u in internal if u.get("companies")]
+    eligible = [u for u in internal if _eligible_user(u)]
     excluded_no_company = [u["email"] for u in internal if not u.get("companies")]
     ready = []
     failed = []
@@ -463,6 +481,7 @@ async def build_readiness_report(
         "ready_users": len(ready),
         "failed_users": failed,
         "excluded_no_company": excluded_no_company,
+        "excluded_paused": [u['email'] for u in internal if u.get('delivery_paused')],
         "total_articles": total_articles,
         "average_articles_per_person": round(total_articles / len(ready), 2) if ready else 0,
         "minimum_articles": min(article_counts) if article_counts else 0,
@@ -526,7 +545,7 @@ async def daily_scan() -> None:
     companies_to_scan = bs_cfg.get("companies_to_scan", 5)
 
     users = await get_all_users()
-    users = [u for u in users if u.get("email", "").endswith("@solace.com")]
+    users = [u for u in users if _eligible_user(u)]
 
     print(f"Daily scan for {len(users)} users (strength >= {min_strength})...")
     failures = 0
