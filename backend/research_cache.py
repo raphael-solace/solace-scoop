@@ -3,12 +3,13 @@ import hashlib
 import json
 import os
 
-VERSION = 'litellm-public-v2'
+VERSION = 'litellm-public-v3'
 
 
 def identifier(key):
     model = os.getenv('LITELLM_RESEARCH_MODEL', 'azure-gpt-5.6-luna')
-    return hashlib.sha256(json.dumps([VERSION, model, key], default=str).encode()).hexdigest()
+    weekly = os.getenv('LITELLM_WEEKLY_MODEL', 'gemini-3.8-flash')
+    return hashlib.sha256(json.dumps([VERSION, model, weekly, key], default=str).encode()).hexdigest()
 
 
 async def read(key):

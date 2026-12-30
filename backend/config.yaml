@@ -53,10 +53,10 @@ litellm:
   # Dollar limits apply to scheduled tasks and their recovery runs.
   scheduled_usd: 65
   batch_usd:
-    weekly: 8.50
+    weekly: 12.50
     daily: 0.90
     brand: 0.30
-    repair: 5.00  # explicit operator recovery only; no schedule uses this allowance
+    repair: 12.50  # explicit operator recovery only; no schedule uses this allowance
   max_retries: 2
   retry_base_delay_sec: 1
 

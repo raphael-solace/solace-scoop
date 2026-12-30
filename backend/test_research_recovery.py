@@ -98,7 +98,8 @@ def test_scheduled_search_uses_bounded_news_prompt(monkeypatch):
         prompt=call.await_args.kwargs['prompt']
         assert len(prompt)<1800
         assert 'Example Bank' in prompt and 'exact HTTPS article URLs' in prompt
-        assert 'Return only a JSON array' in call.await_args.kwargs['system']
+        assert call.await_args.kwargs['provider']=='gpt'
+        assert call.await_args_list[0].kwargs['research_model']=='gemini-3.8-flash'
 
 
 def test_gateway_deadline_cancels_stalled_request_and_keeps_ambiguous_hold(monkeypatch):
@@ -123,3 +124,21 @@ def test_gateway_deadline_cancels_stalled_request_and_keeps_ambiguous_hold(monke
         assert limits==[60]
         settle.assert_not_awaited()
         hold.finish.assert_not_awaited()
+
+
+def test_provider_citation_wrappers_resolve_without_following_arbitrary_links():
+    import grounding,httpx
+    from contextlib import asynccontextmanager
+    reply={'search_results':[{'url':'https://vertexaisearch.cloud.google.com/grounding-api-redirect/test'}]}
+    @asynccontextmanager
+    async def stream(*args,**kwargs):
+        yield httpx.Response(302,headers={'Location':'https://news.example.org/article'})
+    with patch('grounding.httpx.AsyncClient.stream',stream), \
+         patch('grounding._public',AsyncMock(return_value=True)) as public:
+        asyncio.run(grounding.resolve(reply))
+        assert reply['search_results'][0]['url']=='https://news.example.org/article'
+        public.assert_awaited_once_with('news.example.org')
+    reply={'search_results':[{'url':'https://vertexaisearch.cloud.google.com/grounding-api-redirect/test'}]}
+    with patch('grounding.httpx.AsyncClient.stream',stream),patch('grounding._public',AsyncMock(return_value=False)):
+        with pytest.raises(ValueError,match='public publisher'):
+            asyncio.run(grounding.resolve(reply))

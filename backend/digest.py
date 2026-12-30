@@ -89,6 +89,7 @@ ALL_TAGS = ", ".join(SIGNAL_CATEGORIES.keys())
 
 async def _call_model(
     system: str, prompt: str, max_tokens: int | None = None, provider: str = "research",
+    research_model: str | None = None,
 ) -> dict:
     """Route web research and inexpensive duplicate review through LiteLLM."""
     # Older standalone jobs use "pplx" as the name of the research operation.
@@ -101,7 +102,7 @@ async def _call_model(
         wait = settings["retry_base_delay_sec"] * (2 ** attempt) + random.random()
         try:
             result = await llm_gateway.complete(
-                system, prompt, review=review, tokens=max_tokens or settings["max_tokens"]
+                system, prompt, review=review, tokens=max_tokens or settings["max_tokens"], model=research_model,
             )
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
@@ -444,12 +445,38 @@ IMPORTANT: If the news article NAMES a real person at {company} (appointed, quot
             "when that person is explicitly named in the evidence. Keep each object concise."
         )
 
+    evidence = None
+    if query_type['name'] == 'weekly' and model_budget.scheduled():
+        evidence = await _call_model(
+            system=(f"Today is {today.isoformat()}. Use web search for public company news. "
+                    "Return brief factual notes with exact event dates and clickable citations to "
+                    "individual articles. Do not invent dates, people or URLs. Avoid news indexes and homepages."),
+            prompt=(f"Find specific dated articles or press releases about {company} from "
+                    f"{cutoff.isoformat()} through {today.isoformat()}. Check company announcements "
+                    "and named trade or local press for leadership, technology, partnerships, "
+                    "contracts, financial or competitive developments. Summarize up to four events "
+                    "with individual article citations. Say when no recent dated evidence is found."),
+            max_tokens=1600,
+            research_model=os.getenv('LITELLM_WEEKLY_MODEL', 'gemini-3.8-flash'),
+        )
+        from grounding import resolve
+        await asyncio.wait_for(resolve(evidence), timeout=30)
     items = None
     for parse_attempt in range(2):
-        data = await _call_model(system=system, prompt=user_prompt, provider="research",
-                                 max_tokens=1050 if query_type["name"] == "breaking" else 2200)
+        if evidence is not None:
+            data = evidence
+            answer = await _call_model(
+                system='Extract public evidence into the requested JSON array. Do not add unsupported facts or dates. Return [] when no dated event qualifies.',
+                prompt=user_prompt + '\nUse ONLY this evidence and its publisher links:\n' +
+                       json.dumps({'notes':data['choices'][0]['message']['content'],
+                                   'sources':data.get('search_results', [])}),
+                provider='gpt', max_tokens=2200,
+            )
+        else:
+            data = answer = await _call_model(system=system, prompt=user_prompt, provider="research",
+                                     max_tokens=1050 if query_type["name"] == "breaking" else 2200)
         try:
-            content = data["choices"][0]["message"]["content"]
+            content = answer["choices"][0]["message"]["content"]
             items = _parse_json(content)
             break
         except (KeyError, IndexError, TypeError, json.JSONDecodeError, ValueError):
@@ -467,6 +494,7 @@ IMPORTANT: If the news article NAMES a real person at {company} (appointed, quot
         # Require item-specific sources. Copying all response citations onto every
         # item can attach unrelated articles to unsupported claims.
         _ground_sources(item, data)
+        item['sources'] = [url for url in item.get('sources', []) if _is_specific_article_url(url)]
 
     # HARD DATE + SOURCE FILTER: a signal ships ONLY if it has a parseable date within the
     # window and the absolute freshness floor. Undated / unparseable / stale /
@@ -546,6 +574,8 @@ Return JSON (no markdown):
 
 async def _enrich_all_contacts(items: list[dict]) -> list[dict]:
     """Enrich signals that are missing contacts with a dedicated search."""
+    if os.getenv('SCOOP_BATCH') == 'repair':
+        return items
     # Optional lookups must leave room for every company's news search.
     lookups = 0
     for item in items:
@@ -1373,7 +1403,7 @@ async def warm_weekly_research(users, delivery_date):
     ctx = get_solace_context()
     failures = 0
     names = list(ordered.values())
-    width = 2
+    width = 4
     for offset in range(0, len(names), width):
         print(f"[research-start] {', '.join(names[offset:offset + width])}", flush=True)
         results = await asyncio.gather(*(
@@ -1453,6 +1483,8 @@ async def generate_digest_for_user(user: dict, *, delivery_date: date | None = N
     if model_budget.scheduled():
         # Leave room for later users. Prioritize a small number of uncovered companies.
         recovery_companies = recovery_companies[:2]
+    if os.getenv('SCOOP_BATCH') == 'repair':
+        recovery_companies = []
     if recovery_companies:
         print(f"  [recovery] Checking newsrooms and trade press for {len(recovery_companies)} accounts")
         seller_context = get_solace_context()

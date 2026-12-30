@@ -96,6 +96,8 @@ def quality_filter(items: list[dict], user_companies: list[str]) -> list[dict]:
 
 async def enrich_linkedin(items: list[dict]) -> list[dict]:
     """Find real LinkedIn profile URLs for contacts."""
+    if os.getenv('SCOOP_BATCH') == 'repair':
+        return items
     from digest import _call_model
 
     # Collect unique contacts needing LinkedIn
